@@ -1,0 +1,324 @@
+version: '3.8'
+
+services:
+  # Shared MongoDB instances (each service can have its own DB)
+  mongodb-auth:
+    image: mongo:7
+    container_name: ims-mongodb-auth
+    restart: unless-stopped
+    ports:
+      - "27018:27017"
+    volumes:
+      - mongodb_auth_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_auth
+    networks:
+      - ims-network
+
+  mongodb-patient:
+    image: mongo:7
+    container_name: ims-mongodb-patient
+    restart: unless-stopped
+    ports:
+      - "27019:27017"
+    volumes:
+      - mongodb_patient_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_patient
+    networks:
+      - ims-network
+
+  mongodb-image:
+    image: mongo:7
+    container_name: ims-mongodb-image
+    restart: unless-stopped
+    ports:
+      - "27020:27017"
+    volumes:
+      - mongodb_image_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_image
+    networks:
+      - ims-network
+
+  mongodb-diagnostic:
+    image: mongo:7
+    container_name: ims-mongodb-diagnostic
+    restart: unless-stopped
+    ports:
+      - "27021:27017"
+    volumes:
+      - mongodb_diagnostic_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_diagnostic
+    networks:
+      - ims-network
+
+  mongodb-financial:
+    image: mongo:7
+    container_name: ims-mongodb-financial
+    restart: unless-stopped
+    ports:
+      - "27022:27017"
+    volumes:
+      - mongodb_financial_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_financial
+    networks:
+      - ims-network
+
+  mongodb-audit:
+    image: mongo:7
+    container_name: ims-mongodb-audit
+    restart: unless-stopped
+    ports:
+      - "27023:27017"
+    volumes:
+      - mongodb_audit_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ims_audit
+    networks:
+      - ims-network
+
+  # Microservices
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    container_name: ims-auth-service
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    environment:
+      - NODE_ENV=production
+      - PORT=5001
+      - MONGODB_URI=mongodb://mongodb-auth:27017/ims_auth
+      - JWT_SECRET=${JWT_SECRET:-change_this_secret_in_production}
+      - JWT_EXPIRE=7d
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-change_this_32_char_key_in_prod}
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - mongodb-auth
+    networks:
+      - ims-network
+
+  patient-service:
+    build:
+      context: .
+      dockerfile: services/patient-service/Dockerfile
+    container_name: ims-patient-service
+    restart: unless-stopped
+    ports:
+      - "5002:5002"
+    environment:
+      - NODE_ENV=production
+      - PORT=5002
+      - MONGODB_URI=mongodb://mongodb-patient:27017/ims_patient
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - IMAGE_SERVICE_URL=http://image-service:5003
+      - DIAGNOSTIC_SERVICE_URL=http://diagnostic-service:5004
+      - FINANCIAL_SERVICE_URL=http://financial-service:5005
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - mongodb-patient
+      - auth-service
+    networks:
+      - ims-network
+
+  image-service:
+    build:
+      context: .
+      dockerfile: services/image-service/Dockerfile
+    container_name: ims-image-service
+    restart: unless-stopped
+    ports:
+      - "5003:5003"
+    environment:
+      - NODE_ENV=production
+      - PORT=5003
+      - MONGODB_URI=mongodb://mongodb-image:27017/ims_image
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - PATIENT_SERVICE_URL=http://patient-service:5002
+      - FINANCIAL_SERVICE_URL=http://financial-service:5005
+      - CLIENT_URL=http://localhost:3000
+    volumes:
+      - ./uploads:/app/uploads
+    depends_on:
+      - mongodb-image
+      - auth-service
+    networks:
+      - ims-network
+
+  diagnostic-service:
+    build:
+      context: .
+      dockerfile: services/diagnostic-service/Dockerfile
+    container_name: ims-diagnostic-service
+    restart: unless-stopped
+    ports:
+      - "5004:5004"
+    environment:
+      - NODE_ENV=production
+      - PORT=5004
+      - MONGODB_URI=mongodb://mongodb-diagnostic:27017/ims_diagnostic
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - IMAGE_SERVICE_URL=http://image-service:5003
+      - FINANCIAL_SERVICE_URL=http://financial-service:5005
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - mongodb-diagnostic
+      - auth-service
+    networks:
+      - ims-network
+
+  financial-service:
+    build:
+      context: .
+      dockerfile: services/financial-service/Dockerfile
+    container_name: ims-financial-service
+    restart: unless-stopped
+    ports:
+      - "5005:5005"
+    environment:
+      - NODE_ENV=production
+      - PORT=5005
+      - MONGODB_URI=mongodb://mongodb-financial:27017/ims_financial
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - mongodb-financial
+      - auth-service
+    networks:
+      - ims-network
+
+  workflow-service:
+    build:
+      context: .
+      dockerfile: services/workflow-service/Dockerfile
+    container_name: ims-workflow-service
+    restart: unless-stopped
+    ports:
+      - "5006:5006"
+    environment:
+      - NODE_ENV=production
+      - PORT=5006
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - IMAGE_SERVICE_URL=http://image-service:5003
+      - DIAGNOSTIC_SERVICE_URL=http://diagnostic-service:5004
+      - AUDIT_SERVICE_URL=http://audit-service:5008
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - auth-service
+    networks:
+      - ims-network
+
+  query-service:
+    build:
+      context: .
+      dockerfile: services/query-service/Dockerfile
+    container_name: ims-query-service
+    restart: unless-stopped
+    ports:
+      - "5007:5007"
+    environment:
+      - NODE_ENV=production
+      - PORT=5007
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - PATIENT_SERVICE_URL=http://patient-service:5002
+      - IMAGE_SERVICE_URL=http://image-service:5003
+      - DIAGNOSTIC_SERVICE_URL=http://diagnostic-service:5004
+      - FINANCIAL_SERVICE_URL=http://financial-service:5005
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - auth-service
+    networks:
+      - ims-network
+
+  audit-service:
+    build:
+      context: .
+      dockerfile: services/audit-service/Dockerfile
+    container_name: ims-audit-service
+    restart: unless-stopped
+    ports:
+      - "5008:5008"
+    environment:
+      - NODE_ENV=production
+      - PORT=5008
+      - MONGODB_URI=mongodb://mongodb-audit:27017/ims_audit
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - mongodb-audit
+      - auth-service
+    networks:
+      - ims-network
+
+  # API Gateway
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: ims-gateway
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      - NODE_ENV=production
+      - PORT=4000
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - PATIENT_SERVICE_URL=http://patient-service:5002
+      - IMAGE_SERVICE_URL=http://image-service:5003
+      - DIAGNOSTIC_SERVICE_URL=http://diagnostic-service:5004
+      - FINANCIAL_SERVICE_URL=http://financial-service:5005
+      - WORKFLOW_SERVICE_URL=http://workflow-service:5006
+      - QUERY_SERVICE_URL=http://query-service:5007
+      - AUDIT_SERVICE_URL=http://audit-service:5008
+      - CLIENT_URL=http://localhost:3000
+    depends_on:
+      - auth-service
+      - patient-service
+      - image-service
+      - diagnostic-service
+      - financial-service
+      - workflow-service
+      - query-service
+      - audit-service
+    networks:
+      - ims-network
+
+  # Frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: frontend
+    container_name: ims-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    environment:
+      - REACT_APP_API_URL=http://localhost:4000/api
+    depends_on:
+      - gateway
+    networks:
+      - ims-network
+
+volumes:
+  mongodb_auth_data:
+    driver: local
+  mongodb_patient_data:
+    driver: local
+  mongodb_image_data:
+    driver: local
+  mongodb_diagnostic_data:
+    driver: local
+  mongodb_financial_data:
+    driver: local
+  mongodb_audit_data:
+    driver: local
+
+networks:
+  ims-network:
+    driver: bridge
+
