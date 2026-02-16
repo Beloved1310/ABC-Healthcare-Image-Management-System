@@ -1,0 +1,724 @@
+const BaseService = require('./BaseService');
+const { Patient } = require('../models');
+const { ValidationError, NotFoundError, ForbiddenError, ConflictError, BadRequestError } = require('@ims/shared').errors;
+const { Role, MEDICAL_STAFF_ROLES } = require('../utils/roles');
+
+/**
+ * Patient Service
+ * Handles patient CRUD operations and medical history management
+ */
+class PatientService extends BaseService {
+  constructor(userRepository, imageClient, diagnosticClient, financialClient, authClient = null) {
+    super({
+      userRepository
+    });
+    this.imageClient = imageClient;
+    this.diagnosticClient = diagnosticClient;
+    this.financialClient = financialClient;
+    this.authClient = authClient; // ServiceClient for auth-service (optional, for syncing patient data)
+  }
+
+  /**
+   * Create a new patient
+   * @param {Object} patientData - Patient data
+   * @returns {Promise<Object>} Created patient
+   */
+  async createPatient(patientData, isServiceCall = false) {
+    try {
+      // For service-to-service calls (sync from auth-service), password is not required
+      // For regular user registration, password is required
+      const requiredFields = isServiceCall
+        ? ['email', 'firstName', 'lastName', 'dateOfBirth']
+        : ['email', 'password', 'firstName', 'lastName', 'dateOfBirth', 'ssn'];
+      
+      // Validate required fields
+      this.validateRequiredFields(patientData, requiredFields);
+
+      // Validate email
+      this.validateEmail(patientData.email);
+
+      // Validate date of birth
+      const dob = new Date(patientData.dateOfBirth);
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        throw new ValidationError('Invalid date of birth', {
+          dateOfBirth: 'Invalid date of birth'
+        });
+      }
+
+      // Check if patient already exists
+      const existing = await this.repositories.userRepository.findByEmail(patientData.email);
+      if (existing) {
+        throw new ConflictError('Patient with this email already exists', 'email');
+      }
+
+      // Sanitize inputs
+      const sanitizedData = {
+        ...patientData,
+        firstName: this.sanitizeString(patientData.firstName),
+        lastName: this.sanitizeString(patientData.lastName),
+        email: patientData.email.toLowerCase().trim(),
+        role: 'patient'
+      };
+
+      // For service calls, use provided _id to maintain consistency
+      // For regular calls, let MongoDB generate _id
+      if (isServiceCall && patientData._id) {
+        const mongoose = require('mongoose');
+        if (mongoose.Types.ObjectId.isValid(patientData._id)) {
+          sanitizedData._id = new mongoose.Types.ObjectId(patientData._id);
+        }
+      }
+
+      // For service calls without password, generate a random one (won't be used for auth)
+      // The actual authentication happens in auth-service
+      if (isServiceCall && !sanitizedData.password) {
+        sanitizedData.password = require('crypto').randomBytes(32).toString('hex');
+      }
+
+      // Create patient within transaction
+      return await this.withTransaction(async (session) => {
+        const patient = new Patient(sanitizedData);
+        await patient.save({ session });
+        return patient.toSafeObject();
+      });
+    } catch (error) {
+      this.handleError(error, 'CreatePatient');
+      throw error;
+    }
+  }
+
+  /**
+   * Get patient by ID
+   * @param {string} patientId - Patient ID
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Patient document
+   */
+  /**
+   * Sync patient data from auth-service (lazy synchronization)
+   * Uses /api/auth/me endpoint which returns the current user based on JWT token
+   * @param {string} patientId - Patient ID (for validation)
+   * @param {string} token - JWT token for auth-service
+   * @returns {Promise<Object|null>} Patient data from auth-service or null if not found
+   */
+  async syncPatientFromAuthService(patientId, token) {
+    if (!this.authClient) {
+      return null; // No auth client configured
+    }
+
+    try {
+      // Use /api/auth/me endpoint which returns the current user based on JWT token
+      const response = await this.authClient.get('/api/auth/me', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+
+      if (response && response.data && response.data.user) {
+        const authUser = response.data.user;
+        
+        // Validate that the user ID matches the requested patient ID
+        const authUserId = authUser._id || authUser.id;
+        if (authUserId && authUserId.toString() !== patientId) {
+          // Token is for a different user, don't sync
+          return null;
+        }
+        
+        // Only sync if it's a patient
+        if (authUser.role === 'patient') {
+          // Create minimal patient record in patient-service database
+          // Use the same _id to maintain consistency
+          const mongoose = require('mongoose');
+          const patientData = {
+            _id: mongoose.Types.ObjectId.isValid(patientId) ? new mongoose.Types.ObjectId(patientId) : patientId,
+            email: authUser.email,
+            firstName: authUser.firstName,
+            lastName: authUser.lastName,
+            role: 'patient',
+            dateOfBirth: authUser.dateOfBirth,
+            phoneNumber: authUser.phoneNumber,
+            address: authUser.address,
+            isActive: authUser.isActive !== false // Default to true if not specified
+          };
+
+          // Only create if it doesn't exist (race condition protection)
+          const existing = await this.repositories.userRepository.findById(patientId);
+          if (!existing) {
+            const newPatient = new Patient(patientData);
+            await newPatient.save();
+            const logger = require('@ims/shared').utils.logger;
+            logger.info('Synced patient from auth-service', {
+              patientId,
+              email: authUser.email
+            });
+            return newPatient;
+          } else {
+            // Patient already exists, return it
+            return existing;
+          }
+        }
+      }
+      return null;
+    } catch (error) {
+      // If auth-service is unavailable or patient doesn't exist there, return null
+      // Don't log as error - this is expected in some scenarios
+      const logger = require('@ims/shared').utils.logger;
+      if (process.env.NODE_ENV === 'development') {
+        logger.debug('Could not sync patient from auth-service', {
+          patientId,
+          error: error.message,
+          errorCode: error.errorCode
+        });
+      }
+      return null;
+    }
+  }
+
+  async getPatientById(patientId, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+
+      // Business rule: Check access permissions
+      // Support both id and _id from JWT token
+      const userId = currentUser.id || currentUser._id;
+      const isOwnProfile = currentUser.role === Role.PATIENT && 
+        userId && userId.toString() === patientId;
+      const isMedicalStaff = MEDICAL_STAFF_ROLES.includes(currentUser.role);
+
+      if (!isOwnProfile && !isMedicalStaff) {
+        throw new ForbiddenError('Access denied: Insufficient permissions');
+      }
+
+      let patient = await this.repositories.userRepository.findById(patientId);
+      
+      // If patient doesn't exist but user is authenticated with patient role,
+      // try to sync from auth-service (lazy synchronization)
+      if ((!patient || patient.role !== 'patient') && isOwnProfile && currentUser.token) {
+        const logger = require('@ims/shared').utils.logger;
+        logger.debug('Patient not found in patient-service, attempting to sync from auth-service', {
+          patientId,
+          userId: userId?.toString()
+        });
+        
+        // Try to sync patient data from auth-service
+        const syncedPatient = await this.syncPatientFromAuthService(patientId, currentUser.token);
+        if (syncedPatient) {
+          patient = syncedPatient;
+        }
+      }
+
+      if (!patient || patient.role !== 'patient') {
+        throw new NotFoundError('Patient', patientId);
+      }
+
+      // Decrypt sensitive data for authorized users
+      if (isMedicalStaff || isOwnProfile) {
+        return this.repositories.userRepository.decryptSensitiveData(patient);
+      }
+
+      return patient.toSafeObject();
+    } catch (error) {
+      // Don't log operational errors (NotFoundError, ForbiddenError, ValidationError) as errors
+      // These are expected business logic errors, not system failures
+      if (!error.isOperational || error.statusCode >= 500) {
+      this.handleError(error, 'GetPatientById');
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Update patient information
+   * @param {string} patientId - Patient ID
+   * @param {Object} updateData - Data to update
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Updated patient
+   */
+  async updatePatient(patientId, updateData, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+
+      // Business rule: Check access permissions
+      // Support both id and _id from JWT token
+      const userId = currentUser.id || currentUser._id;
+      const isOwnProfile = currentUser.role === 'patient' && 
+        userId && userId.toString() === patientId;
+      const isMedicalStaff = ['admin', 'doctor'].includes(currentUser.role);
+
+      if (!isOwnProfile && !isMedicalStaff) {
+        throw new ForbiddenError('Access denied: Insufficient permissions');
+      }
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new NotFoundError('Patient', patientId);
+      }
+
+      // Business rule: Patients cannot change certain fields
+      if (isOwnProfile && !isMedicalStaff) {
+        const restrictedFields = ['role', 'ssn', 'dateOfBirth', 'isActive'];
+        restrictedFields.forEach(field => {
+          if (updateData[field] !== undefined) {
+            throw new BadRequestError(`Cannot update restricted field: ${field}`);
+          }
+        });
+      }
+
+      // Validate email if provided
+      if (updateData.email) {
+        this.validateEmail(updateData.email);
+        updateData.email = updateData.email.toLowerCase().trim();
+      }
+
+      // Sanitize string fields
+      if (updateData.firstName) updateData.firstName = this.sanitizeString(updateData.firstName);
+      if (updateData.lastName) updateData.lastName = this.sanitizeString(updateData.lastName);
+
+      return await this.withTransaction(async (session) => {
+        const updated = await this.repositories.userRepository.updateById(
+          patientId,
+          updateData,
+          session
+        );
+        return updated.toSafeObject();
+      });
+    } catch (error) {
+      this.handleError(error, 'UpdatePatient');
+      throw error;
+    }
+  }
+
+  /**
+   * Get complete patient history
+   * @param {string} patientId - Patient ID
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Patient history
+   */
+  async getPatientHistory(patientId, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+
+      // Business rule: Check access permissions
+      // Support both id and _id from JWT token
+      const userId = currentUser.id || currentUser._id;
+      const isOwnProfile = currentUser.role === Role.PATIENT && 
+        userId && userId.toString() === patientId;
+      const isMedicalStaff = MEDICAL_STAFF_ROLES.includes(currentUser.role);
+
+      if (!isOwnProfile && !isMedicalStaff) {
+        throw new ForbiddenError('Access denied: Insufficient permissions');
+      }
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new NotFoundError('Patient', patientId);
+      }
+
+      // Fetch all related data in parallel via service clients
+      const token = currentUser.token || '';
+      const [imagesResponse, diagnosticsResponse, financialResponse] = await Promise.all([
+        this.imageClient.get(`/api/images?patientId=${patientId}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        }).catch(() => ({ data: { data: [] } })),
+        this.diagnosticClient.get(`/api/diagnostics?patientId=${patientId}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        }).catch(() => ({ data: { data: [] } })),
+        this.financialClient.get(`/api/financial/patient/${patientId}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        }).catch(() => ({ data: { data: [] } }))
+      ]);
+
+      const images = imagesResponse.data?.data || imagesResponse.data || [];
+      const diagnostics = diagnosticsResponse.data?.data || diagnosticsResponse.data || [];
+      const financialRecords = financialResponse.data?.data || financialResponse.data || [];
+
+      // Calculate totals
+      const totalCost = financialRecords.reduce((sum, record) => sum + record.amount, 0);
+      const paidCost = financialRecords
+        .filter(r => r.paymentStatus === 'paid')
+        .reduce((sum, record) => sum + record.amount, 0);
+
+      return {
+        patient: {
+          userId: patient.userId,
+          firstName: patient.firstName,
+          lastName: patient.lastName,
+          email: patient.email,
+          dateOfBirth: patient.dateOfBirth,
+          age: patient.getAge ? patient.getAge() : null
+        },
+        images,
+        diagnostics,
+        financialRecords,
+        summary: {
+          totalCost,
+          paidCost,
+          pendingCost: totalCost - paidCost,
+          imageCount: images.length,
+          diagnosticCount: diagnostics.length,
+          recordCount: financialRecords.length
+        }
+      };
+    } catch (error) {
+      this.handleError(error, 'GetPatientHistory');
+      throw error;
+    }
+  }
+
+  /**
+   * Add medical condition to patient history
+   * @param {string} patientId - Patient ID
+   * @param {Object} conditionData - Condition data
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Updated patient
+   */
+  async addMedicalCondition(patientId, conditionData, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+      this.validateRequiredFields(conditionData, ['condition']);
+
+      // Business rule: Only medical staff can add conditions
+      if (!['admin', 'doctor', 'radiologist'].includes(currentUser.role)) {
+        throw new ForbiddenError('Access denied: Only medical staff can add medical conditions');
+      }
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new Error('Patient not found');
+      }
+
+      // Business rule: Validate condition status
+      const validStatuses = ['Active', 'Resolved', 'Chronic', 'Monitoring'];
+      const status = conditionData.status || 'Active';
+      if (!validStatuses.includes(status)) {
+        throw new ValidationError(`Invalid condition status. Must be one of: ${validStatuses.join(', ')}`, {
+          status: `Invalid condition status. Must be one of: ${validStatuses.join(', ')}`
+        });
+      }
+
+      return await this.withTransaction(async (session) => {
+        patient.addMedicalCondition(
+          this.sanitizeString(conditionData.condition),
+          status,
+          conditionData.notes ? this.sanitizeString(conditionData.notes) : ''
+        );
+        await patient.save({ session });
+        return patient.toSafeObject();
+      });
+    } catch (error) {
+      this.handleError(error, 'AddMedicalCondition');
+      throw error;
+    }
+  }
+
+  /**
+   * Add current condition
+   * @param {string} patientId - Patient ID
+   * @param {Object} conditionData - Condition data
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Updated patient
+   */
+  async addCurrentCondition(patientId, conditionData, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+      this.validateRequiredFields(conditionData, ['condition']);
+
+      // Business rule: Only medical staff can add current conditions
+      if (!['admin', 'doctor', 'radiologist'].includes(currentUser.role)) {
+        throw new Error('Access denied: Only medical staff can add current conditions');
+      }
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new Error('Patient not found');
+      }
+
+      // Business rule: Validate severity
+      const validSeverities = ['Low', 'Medium', 'High', 'Critical'];
+      const severity = conditionData.severity || 'Medium';
+      if (!validSeverities.includes(severity)) {
+        throw new ValidationError(`Invalid severity. Must be one of: ${validSeverities.join(', ')}`, {
+          severity: `Invalid severity. Must be one of: ${validSeverities.join(', ')}`
+        });
+      }
+
+      return await this.withTransaction(async (session) => {
+        patient.addCurrentCondition(
+          this.sanitizeString(conditionData.condition),
+          severity,
+          conditionData.treatmentPlan ? this.sanitizeString(conditionData.treatmentPlan) : ''
+        );
+        await patient.save({ session });
+        return patient.toSafeObject();
+      });
+    } catch (error) {
+      this.handleError(error, 'AddCurrentCondition');
+      throw error;
+    }
+  }
+
+  /**
+   * Add allergy
+   * @param {string} patientId - Patient ID
+   * @param {Object} allergyData - Allergy data
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Updated patient
+   */
+  async addAllergy(patientId, allergyData, currentUser) {
+    try {
+      this.validateObjectId(patientId, 'Patient ID');
+      this.validateRequiredFields(allergyData, ['allergen']);
+
+      // Business rule: Only medical staff can add allergies
+      if (!['admin', 'doctor', 'radiologist'].includes(currentUser.role)) {
+        throw new Error('Access denied: Only medical staff can add allergies');
+      }
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new Error('Patient not found');
+      }
+
+      // Business rule: Validate severity
+      const validSeverities = ['Mild', 'Moderate', 'Severe', 'Life-threatening'];
+      const severity = allergyData.severity || 'Moderate';
+      if (!validSeverities.includes(severity)) {
+        throw new Error(`Invalid severity. Must be one of: ${validSeverities.join(', ')}`);
+      }
+
+      return await this.withTransaction(async (session) => {
+        patient.addAllergy(
+          this.sanitizeString(allergyData.allergen),
+          severity,
+          allergyData.notes ? this.sanitizeString(allergyData.notes) : ''
+        );
+        await patient.save({ session });
+        return patient.toSafeObject();
+      });
+    } catch (error) {
+      this.handleError(error, 'AddAllergy');
+      throw error;
+    }
+  }
+
+  /**
+   * Get all patients (for medical staff)
+   * Queries auth-service for patients with role='patient' (source of truth)
+   * @param {Object} filters - Filter criteria
+   * @param {Object} options - Query options
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Object>} Array of patients with pagination info
+   */
+  async getAllPatients(filters = {}, options = {}, currentUser) {
+    try {
+      // Business rule: Only medical staff can view all patients
+      if (!['admin', 'doctor', 'radiologist'].includes(currentUser.role)) {
+        throw new ForbiddenError('Access denied: Insufficient permissions');
+      }
+
+      // Query auth-service for patients (source of truth)
+      // No syncing - just query the auth-service directly
+      if (!this.authClient) {
+        throw new Error('Auth service client not configured');
+      }
+
+      // Build query parameters
+      const queryParams = {
+        role: 'patient',
+        ...(filters.isActive !== undefined && { isActive: filters.isActive }),
+        ...(filters.search && { search: filters.search }),
+        limit: options.limit || 10,
+        skip: options.skip || 0,
+        page: options.page || 1,
+        sort: options.sort || '-createdAt'
+      };
+
+      // Use service token for inter-service authentication
+      const serviceToken = process.env.SERVICE_TOKEN || 'ims-service-token-secret-change-in-production';
+      
+      const response = await this.authClient.get(`/api/auth/users/role/patient`, {
+        params: queryParams,
+        headers: {
+          'X-Service-Token': serviceToken
+        }
+      });
+
+      const authData = response.data?.data || response.data || {};
+      const patients = authData.users || [];
+      const total = authData.total || 0;
+      
+      return {
+        patients,
+        total,
+        page: authData.page || options.page || 1,
+        limit: authData.limit || options.limit || 10,
+        totalPages: authData.totalPages || Math.ceil(total / (options.limit || 10))
+      };
+    } catch (error) {
+      this.handleError(error, 'GetAllPatients');
+      throw error;
+    }
+  }
+
+  /**
+   * Get list of medical staff for assignment
+   * Queries auth-service for staff with roles: admin, doctor, radiologist (source of truth)
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<Array>} Array of medical staff members
+   */
+  async getStaffListForAssignment(currentUser) {
+    try {
+      // Business rule: Medical staff can view other medical staff for assignment
+      // Allow service-to-service calls (system role) or medical staff roles
+      const isServiceCall = currentUser.isServiceCall || currentUser.role === 'system';
+      const isMedicalStaff = ['admin', 'doctor', 'radiologist'].includes(currentUser.role);
+      
+      if (!isServiceCall && !isMedicalStaff) {
+        throw new ForbiddenError('Access denied: Only medical staff can view staff list');
+      }
+
+      // Query auth-service for medical staff (source of truth)
+      // Similar to getAllPatients, we query auth-service directly
+      if (!this.authClient) {
+        throw new Error('Auth service client not configured');
+      }
+
+      const staffRoles = ['admin', 'doctor', 'radiologist'];
+      const allStaff = [];
+
+      // Use service token for inter-service authentication
+      const serviceToken = process.env.SERVICE_TOKEN || 'ims-service-token-secret-change-in-production';
+
+      // Query each role from auth-service
+      for (const role of staffRoles) {
+        try {
+          console.log(`[PatientService] Fetching ${role} staff from auth-service...`);
+          const response = await this.authClient.get(`/api/auth/users/role/${role}`, {
+            params: {
+              isActive: true,
+              limit: 1000 // Get all staff members
+            },
+            headers: {
+              'X-Service-Token': serviceToken
+            }
+          });
+
+          console.log(`[PatientService] Auth-service response for ${role}:`, {
+            status: response.status,
+            hasData: !!response.data,
+            dataKeys: response.data ? Object.keys(response.data) : [],
+            hasDataData: !!response.data?.data,
+            dataDataKeys: response.data?.data ? Object.keys(response.data.data) : [],
+            hasUsers: !!response.data?.data?.users,
+            userCount: response.data?.data?.users?.length || 0
+          });
+
+          const authData = response.data?.data || response.data || {};
+          const roleStaff = authData.users || [];
+          
+          console.log(`[PatientService] Extracted ${roleStaff.length} ${role} staff members`);
+          
+          // Exclude password and ensure required fields
+          const cleanStaff = roleStaff.map(member => {
+            const staffObj = member.toObject ? member.toObject() : member;
+            delete staffObj.password;
+            return {
+              _id: staffObj._id,
+              userId: staffObj.userId,
+              firstName: staffObj.firstName,
+              lastName: staffObj.lastName,
+              email: staffObj.email,
+              role: staffObj.role,
+              specialization: staffObj.specialization || null,
+              ...staffObj
+            };
+          });
+          
+          allStaff.push(...cleanStaff);
+        } catch (error) {
+          console.error(`[PatientService] Error fetching ${role} staff from auth-service:`, {
+            message: error.message,
+            statusCode: error.response?.status,
+            statusText: error.response?.statusText,
+            responseData: error.response?.data,
+            stack: error.stack
+          });
+          // Continue with other roles even if one fails
+        }
+      }
+
+      // Sort by name
+      allStaff.sort((a, b) => {
+        const nameA = `${a.firstName || ''} ${a.lastName || ''}`.trim();
+        const nameB = `${b.firstName || ''} ${b.lastName || ''}`.trim();
+        return nameA.localeCompare(nameB);
+      });
+
+      console.log(`[PatientService] Returning ${allStaff.length} staff members from auth-service`);
+      return allStaff;
+    } catch (error) {
+      this.handleError(error, 'GetStaffListForAssignment');
+      throw error;
+    }
+  }
+
+  /**
+   * Delete patient with cascading deletion of related records
+   * @param {string} patientId - Patient ID
+   * @param {Object} currentUser - Current user making request
+   * @returns {Promise<boolean>} True if deleted
+   */
+  async deletePatient(patientId, currentUser) {
+    try {
+      // Business rule: Only admins can delete patients
+      if (currentUser.role !== 'admin') {
+        throw new ForbiddenError('Access denied: Only admins can delete patients');
+      }
+
+      this.validateObjectId(patientId, 'Patient ID');
+
+      const patient = await this.repositories.userRepository.findById(patientId);
+      if (!patient || patient.role !== 'patient') {
+        throw new NotFoundError('Patient', patientId);
+      }
+
+      const fs = require('fs');
+      const path = require('path');
+
+      return await this.withTransaction(async (session) => {
+        // 1. Get all medical images for this patient to delete files
+        const images = await this.repositories.medicalImageRepository.findByPatientId(patientId, session);
+
+        // 2. Delete image files from filesystem
+        for (const image of images) {
+          if (image.filePath && fs.existsSync(image.filePath)) {
+            try {
+              fs.unlinkSync(image.filePath);
+            } catch (error) {
+              console.error(`Error deleting image file ${image.filePath}:`, error);
+            }
+          }
+        }
+
+        // 3. Delete medical images (cascade)
+        await this.repositories.medicalImageRepository.deleteByPatientId(patientId, session);
+
+        // 4. Delete diagnostic reports (cascade)
+        await this.repositories.diagnosticRepository.deleteByPatientId(patientId, session);
+
+        // 5. Delete financial records (cascade)
+        await this.repositories.financialRecordRepository.deleteByPatientId(patientId, session);
+
+        // 6. Delete audit logs referencing this patient
+        await this.repositories.auditLogRepository.deleteByUserId(patientId, session);
+        await this.repositories.auditLogRepository.deleteByResource('User', patient.userId, session);
+
+        // 7. Finally, delete the patient record
+        const result = await this.repositories.userRepository.deleteById(patientId, session);
+        return result;
+      });
+    } catch (error) {
+      this.handleError(error, 'DeletePatient');
+      throw error;
+    }
+  }
+}
+
+module.exports = PatientService;
